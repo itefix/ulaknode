@@ -50,6 +50,13 @@ smtpd_tls_auth_only = yes
 smtpd_client_restrictions =
     check_client_access cidr:/etc/postfix/fail2ban_clients
 
+# Apply the restrictions above at connect time, so a banned client is refused
+# before it can try AUTH. With the default (yes) they only apply at RCPT TO,
+# which a password-guessing client never reaches. Because of this, no
+# smtpd_client_restrictions or smtpd_helo_restrictions may require
+# permit_sasl_authenticated: nobody has authenticated yet when they run.
+smtpd_delay_reject = no
+
 # Sender / sender-domain blocks and From-header blocks, both managed by
 # ulaknode-block.
 smtpd_sender_restrictions =

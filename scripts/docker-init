@@ -36,7 +36,20 @@ stop_all() {
     [[ -n "${AGENT_PID:-}" ]] && kill "$AGENT_PID" 2>/dev/null || true
     log "Done."
 }
-trap stop_all SIGTERM SIGINT
+
+# Stop the services, wait for them to exit so they can finish writing, then
+# exit, which stops the container.
+on_signal() {
+    trap '' SIGTERM SIGINT
+    stop_all
+    # Also signal anything still running, such as the sleep below, or a service
+    # stopped so early that it had no PID file yet.
+    # shellcheck disable=SC2046  # one argument per PID
+    kill $(jobs -p) 2>/dev/null
+    wait
+    exit 0
+}
+trap on_signal SIGTERM SIGINT
 
 # Remove stale sockets left over from a previous stop/start of this same
 # container — a `docker stop` + `docker start` cycle (as opposed to a fresh
@@ -115,6 +128,10 @@ fi
 # predates ulaknode-block; does nothing otherwise.
 ulaknode-block init || fail "could not set up sender blocking — see ulaknode-block"
 
+# Makes sure bans are enforced, including on volumes created before 2.11.0.
+# Must run before postfix, dovecot and fail2ban start.
+ulaknode-ban init || fail "could not set up ban enforcement — see ulaknode-ban"
+
 log "Starting postfix..."
 postfix start >> "$LOG/postfix.log" 2>> "$LOG/postfix.err"
 
@@ -167,4 +184,14 @@ case "${AGENT_TLS,,}" in
 esac
 
 log "All services running."
-while true; do sleep 60; done
+# There is no cron in the container, so log rotation is scheduled from here:
+# at startup, then hourly. Sleeping in the background lets a shutdown signal be
+# handled without delay.
+minutes=0
+while true; do
+    if (( minutes++ % 60 == 0 )); then
+        ulaknode-logrotate || fail "log rotation failed — run ulaknode-logrotate to see why"
+    fi
+    sleep 60 &
+    wait $!
+done

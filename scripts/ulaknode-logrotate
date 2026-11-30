@@ -1,0 +1,12 @@
+#!/bin/bash
+# ulaknode-logrotate — rotate the logs in /var/log. docker-init runs it hourly.
+# Usage: ulaknode-logrotate [logrotate options]
+#   --force   rotate now, whether or not a log is due
+#   --debug   show what would happen without changing anything
+
+set -euo pipefail
+
+# The state file is on the log volume, so a new container doesn't restart the
+# weekly schedule.
+exec /usr/sbin/logrotate --state /var/log/ulaknode-logrotate.state "$@" \
+    /etc/ulaknode/logrotate.conf

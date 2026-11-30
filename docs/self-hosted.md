@@ -291,6 +291,25 @@ Full details, tuning, and troubleshooting: [docs/fail2ban.md](fail2ban.md).
 
 ---
 
+## Logs
+
+Service logs are in `/var/log` (the `ulak_logs` volume). They are rotated
+weekly, or sooner once a log reaches 100 MB, and 4 old generations are kept:
+`mail.log.1`, then `mail.log.2.gz` to `mail.log.4.gz`. The check runs at
+startup and then every hour.
+
+```bash
+docker exec ulaknode ulaknode-logrotate --debug   # show what is due
+docker exec ulaknode ulaknode-logrotate --force   # rotate everything now
+```
+
+To keep more or less history, bind-mount your own copy of
+[`logrotate/ulaknode.conf`](../logrotate/ulaknode.conf) over
+`/etc/ulaknode/logrotate.conf`. It must be owned by root and not writable by
+others, or logrotate ignores it.
+
+---
+
 ## DNSBL blocklist checking
 
 Inbound connections are checked against DNSBL blocklists (Spamhaus Zen, SpamCop) by `postscreen`, before a full SMTP session even starts. Public DNSBL providers throttle or misclassify queries coming from resolvers that are shared across many users/customers, so this stack runs its own recursive resolver — **Unbound** — dedicated to just this mail server, instead of forwarding to your host's default DNS.

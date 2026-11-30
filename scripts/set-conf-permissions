@@ -14,6 +14,9 @@ fi
 # Mail storage — writable by virtual mail user (uid/gid 5000)
 chown 5000:5000 /var/mail
 chmod 755 /var/mail
+# Keeps the volume non-empty, so that mounting it elsewhere (a sidecar) can't
+# replace the ownership set above. Covers volumes created by older images.
+touch /var/mail/.ulaknode
 
 # DKIM keys — owned by opendkim
 DKIM_DIR="/etc/opendkim/keys"

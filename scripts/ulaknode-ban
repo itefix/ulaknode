@@ -1,41 +1,54 @@
 #!/bin/bash
 # ulaknode-ban — ban/unban an IP at the Postfix/Dovecot application layer.
 # This is fail2ban's action target (see fail2ban/action.d/ulaknode.conf) —
-# it edits the same access-control tables Postfix and Dovecot already read,
-# instead of touching iptables, so no extra container capabilities are
-# needed.
+# it edits access-control tables that Postfix and Dovecot read, instead of
+# touching iptables, so no extra container capabilities are needed.
+#
+# Usage: ulaknode-ban <ban|unban> <ip> <smtp|imap>
+#        ulaknode-ban init     — wire enforcement into the config (run at boot)
 
 set -euo pipefail
 
 PF_TABLE=/etc/postfix/fail2ban_clients
-DC_DIR=/etc/dovecot/fail2ban.d
+DC_TABLE=/etc/dovecot/fail2ban_clients
+DC_LOCK=/run/ulaknode-ban.lock
+
+PF_CHECK="check_client_access cidr:$PF_TABLE"
+# smtpd_client_restrictions of the submission service before 2.11.0
+OLD_SUBMISSION="permit_sasl_authenticated,reject"
+# sha256 of the IMAP filter shipped before 2.11.0
+OLD_IMAP_FILTER_SHA=0ebee31dbabc33560429940a17b7a8f26f7c4ab7d50a9f738b989f945aa96b6b
 
 usage() {
     echo "Usage: ulaknode-ban <ban|unban> <ip> <smtp|imap>" >&2
+    echo "       ulaknode-ban init" >&2
     exit 1
 }
 
-ACTION="${1:-}"
-IP="${2:-}"
-PROTOCOL="${3:-}"
+warn() { echo "ulaknode-ban: WARNING: $*" >&2; }
 
-[[ "$ACTION" == "-h" || "$ACTION" == "--help" || -z "$ACTION" ]] && usage
+# Exit status 0 if $1 is an IP address, or a CIDR network when $2 is "cidr".
+# Prints the canonical form, which is how Postfix and Dovecot write it.
+canonical_ip() {
+    python3 - "$1" "${2:-}" <<'PY'
+import ipaddress, sys
+value, mode = sys.argv[1], sys.argv[2]
+try:
+    if mode == "cidr" and "/" in value:
+        print(ipaddress.ip_network(value))
+    else:
+        print(ipaddress.ip_address(value))
+except ValueError:
+    sys.exit(1)
+PY
+}
 
-case "$ACTION" in
-  ban|unban) ;;
-  *) echo "Error: invalid action '$ACTION'. Allowed: ban|unban" >&2; exit 1 ;;
-esac
-
-[[ -z "$IP" ]] && { echo "Error: ip required" >&2; exit 1; }
-
-case "$PROTOCOL" in
-  smtp|imap) ;;
-  *) echo "Error: invalid protocol '$PROTOCOL'. Allowed: smtp|imap" >&2; exit 1 ;;
-esac
-
-dc_file_for() {
-    # sanitize IP/CIDR into a safe filename (IPv6 colons and CIDR slash)
-    echo "$DC_DIR/$(echo "$1" | tr ':/' '__').conf"
+# fail2ban unbans everything when it stops, which during a container shutdown
+# is after Postfix has gone. The table is read again at the next start.
+reload_postfix() {
+    if postfix status >/dev/null 2>&1; then
+        postfix reload
+    fi
 }
 
 ban_smtp() {
@@ -43,47 +56,156 @@ ban_smtp() {
         grep -qxF '$IP REJECT banned by fail2ban' '$PF_TABLE' ||
         echo '$IP REJECT banned by fail2ban' >> '$PF_TABLE'
     "
-    postfix reload
+    reload_postfix
     echo "ulaknode-ban: banned $IP (smtp)"
 }
 
 unban_smtp() {
     flock "$PF_TABLE" -c "sed -i \"\\#^$IP #d\" '$PF_TABLE'"
-    postfix reload
+    reload_postfix
     echo "ulaknode-ban: unbanned $IP (smtp)"
 }
 
-ban_imap() {
-    local file
-    mkdir -p "$DC_DIR"
-    file="$(dc_file_for "$IP")"
-    cat > "$file" <<EOF
-remote $IP {
-  passdb static {
-    deny = yes
-  }
+# Key of an address in the Dovecot deny list; see conf.d/05-ban.conf.
+dc_key() { printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'; }
+
+# Add or remove one deny list entry. The file is replaced atomically, so
+# Dovecot never reads a half-written list.
+dc_update() {
+    local action="$1" line tmp
+    line="$(dc_key "$IP"):"
+    exec 9>"$DC_LOCK"
+    flock 9
+    [[ -f "$DC_TABLE" ]] || install -m 644 /dev/null "$DC_TABLE"
+    tmp="$(mktemp "$DC_TABLE.XXXXXX")"
+    grep -vxF -- "$line" "$DC_TABLE" > "$tmp" || true
+    [[ "$action" == unban ]] || printf '%s\n' "$line" >> "$tmp"
+    chmod 644 "$tmp"
+    mv "$tmp" "$DC_TABLE"
 }
-EOF
-    if ! doveconf -n >/dev/null 2>&1; then
-        echo "ulaknode-ban: dovecot config invalid after banning $IP, rolling back" >&2
-        rm -f "$file"
-        exit 1
-    fi
-    dovecot reload
+
+ban_imap() {
+    dc_update ban
     echo "ulaknode-ban: banned $IP (imap)"
 }
 
 unban_imap() {
-    local file
-    file="$(dc_file_for "$IP")"
-    rm -f "$file"
-    dovecot reload
+    dc_update unban
     echo "ulaknode-ban: unbanned $IP (imap)"
 }
 
-case "$ACTION-$PROTOCOL" in
-  ban-smtp)   ban_smtp ;;
-  unban-smtp) unban_smtp ;;
-  ban-imap)   ban_imap ;;
-  unban-imap) unban_imap ;;
+# A restriction list with commas and line breaks reduced to single spaces.
+normalize() { tr ',\n\t' '   ' <<< "$1" | xargs; }
+
+# Make Postfix refuse banned clients before AUTH. A persisted volume is only
+# changed where it still has the shipped settings; anything customised is
+# reported instead, since a wrong combination would lock out every user.
+init_postfix() {
+    [[ -f "$PF_TABLE" ]] || install -m 644 /dev/null "$PF_TABLE"
+
+    local value relay
+    value="$(postconf -Ph submission/inet/smtpd_client_restrictions 2>/dev/null || true)"
+    if [[ "$value" == "$OLD_SUBMISSION" ]]; then
+        # The old value is what kept unauthenticated clients out, so only drop
+        # it if the relay restrictions still do that.
+        relay="$(postconf -Ph submission/inet/smtpd_relay_restrictions 2>/dev/null || true)"
+        if [[ "$relay" == "$OLD_SUBMISSION" ]]; then
+            postconf -P "submission/inet/smtpd_client_restrictions=${PF_CHECK// /,}"
+            echo "ulaknode-ban: added the ban check to the submission service"
+        else
+            warn "submission has custom smtpd_relay_restrictions, so it was left unchanged; a banned client can still try passwords over SMTP — see docs/fail2ban.md"
+            return
+        fi
+    fi
+
+    # Connect-time rejection is only safe when every client and HELO
+    # restriction can be evaluated before authentication.
+    local problem="" name rest
+    [[ "$(normalize "$(postconf -h smtpd_client_restrictions)")" == "$PF_CHECK" ]] \
+        || problem="main.cf smtpd_client_restrictions"
+    [[ -z "$(normalize "$(postconf -h smtpd_helo_restrictions)")" ]] \
+        || problem="main.cf smtpd_helo_restrictions"
+    while IFS='=' read -r name rest; do
+        case "$name" in
+          */smtpd_client_restrictions*)
+            [[ "$(normalize "$rest")" == "$PF_CHECK" ]] || problem="master.cf ${name% }" ;;
+          */smtpd_helo_restrictions*)
+            [[ -z "$(normalize "$rest")" ]] || problem="master.cf ${name% }" ;;
+        esac
+    done < <(postconf -P)
+
+    if [[ -n "$problem" ]]; then
+        [[ "$(postconf -h smtpd_delay_reject)" == no ]] \
+            || warn "custom $problem; a banned client can still try passwords over SMTP — see docs/fail2ban.md"
+    elif [[ "$(postconf -h smtpd_delay_reject)" != no ]]; then
+        postconf -e "smtpd_delay_reject = no"
+        echo "ulaknode-ban: set smtpd_delay_reject = no"
+    fi
+}
+
+init_dovecot() {
+    local conf=/etc/dovecot/conf.d/05-ban.conf
+    # Must exist before the passdb that reads it.
+    [[ -f "$DC_TABLE" ]] || install -m 644 /etc/dovecot.defaults/fail2ban_clients "$DC_TABLE"
+    [[ -f "$conf" ]] && return
+    install -m 644 /etc/dovecot.defaults/conf.d/05-ban.conf "$conf"
+    if doveconf -n >/dev/null 2>&1; then
+        echo "ulaknode-ban: added the ban list to the Dovecot configuration"
+    else
+        rm -f "$conf"
+        warn "Dovecot rejects $conf with this configuration; IMAP bans are not enforced"
+    fi
+}
+
+# Replace the IMAP filter that never matched Dovecot 2.4, and widen the old
+# 10 minute window along with it. Runs once: afterwards the old filter is gone.
+init_fail2ban() {
+    local filter=/etc/fail2ban/filter.d/ulaknode-imap.conf
+    local jail=/etc/fail2ban/jail.d/ulaknode.conf
+    [[ -f "$filter" ]] || return 0
+    if [[ "$(sha256sum < "$filter")" == "$OLD_IMAP_FILTER_SHA  -" ]]; then
+        if [[ -f "$jail" ]]; then
+            sed -i -E 's/^(findtime[[:space:]]*=[[:space:]]*)10m[[:space:]]*$/\11d/' "$jail"
+        fi
+        cp /etc/fail2ban.defaults/filter.d/ulaknode-imap.conf "$filter"
+        echo "ulaknode-ban: updated the IMAP filter and the default findtime"
+    elif grep -qF 'Aborted login \(auth failed' "$filter" \
+            && ! grep -qF 'Login aborted' "$filter"; then
+        warn "customised $filter does not match Dovecot 2.4 log lines — compare with /etc/fail2ban.defaults"
+    fi
+}
+
+ACTION="${1:-}"
+
+case "$ACTION" in
+  init)
+    [[ $# -eq 1 ]] || usage
+    rc=0
+    init_postfix  || rc=1
+    init_dovecot  || rc=1
+    init_fail2ban || rc=1
+    exit $rc
+    ;;
+  ban|unban) ;;
+  -h|--help|"") usage ;;
+  *) echo "Error: invalid action '$ACTION'. Allowed: ban|unban|init" >&2; exit 1 ;;
 esac
+
+IP="${2:-}"
+PROTOCOL="${3:-}"
+
+[[ -z "$IP" ]] && { echo "Error: ip required" >&2; exit 1; }
+
+case "$PROTOCOL" in
+  smtp)
+    canonical_ip "$IP" cidr >/dev/null \
+        || { echo "Error: invalid IP address or network '$IP'" >&2; exit 1; }
+    ;;
+  imap)
+    IP="$(canonical_ip "$IP")" \
+        || { echo "Error: imap bans take a single IP address, not '$2'" >&2; exit 1; }
+    ;;
+  *) echo "Error: invalid protocol '$PROTOCOL'. Allowed: smtp|imap" >&2; exit 1 ;;
+esac
+
+"${ACTION}_${PROTOCOL}"

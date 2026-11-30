@@ -3,6 +3,42 @@
 Versions are [semver](https://semver.org/) and match the Docker Hub image
 tags (`ghcr.io/itefix/ulaknode:<version>`).
 
+## 2.11.0 - 2026-11-30
+
+Fixes Fail2ban, which did not stop password guessing, and adds log rotation.
+Upgrade recommended.
+
+- `docker stop` now shuts the services down and exits. Before, the container
+  did not exit and was killed when the stop timeout ran out.
+- Fixed mail delivery breaking when a sidecar mounted a mail volume that was
+  still empty, which changed the ownership of `/var/mail`. The volume now
+  holds a `.ulaknode` file, so it is never empty.
+
+- Logs in `/var/log` are now rotated: weekly, or sooner once a log reaches
+  100 MB, keeping 4 compressed generations. Before, they grew without limit.
+  `ulaknode-logrotate --force` rotates on demand. On the first start after an
+  upgrade, logs already over 100 MB are rotated at once, and only the last 4
+  generations of any older rotated files are kept.
+
+- SMTP bans are now enforced. Banned clients could still try passwords on
+  ports 587 and 25; they are now refused at connect time
+  (`smtpd_delay_reject = no`).
+- IMAP bans now work. The filter did not match Dovecot 2.4 log lines, and
+  Dovecot rejected the configuration written for a ban. Bans are now kept in
+  `/etc/dovecot/fail2ban_clients`. An IMAP ban also refuses SMTP login from
+  the same address.
+- Failed logins are counted over 1 day instead of 10 minutes, so slow guessing
+  is caught. Five failures in a day now ban an address for `bantime`.
+- The container health check no longer reports a running server as unhealthy.
+- Stopping the container no longer logs Fail2ban unban errors.
+- Upgrading: settings in existing volumes are updated at startup if they still
+  have the shipped values, including `findtime` in
+  `/etc/fail2ban/jail.d/ulaknode.conf` if it is `10m`. Look for
+  `ulaknode-ban: WARNING` in `docker logs ulaknode`: it means customised
+  settings were left alone and need a manual change, see
+  [docs/fail2ban.md](docs/fail2ban.md). To exempt your own networks from bans,
+  set `ignoreip` in the jails.
+
 ## 2.10.0 - 2026-11-26
 
 - `ulaknode-agent` can now use TLS: set `ULAKNODE_AGENT_TLS=yes` to encrypt the

@@ -1,6 +1,10 @@
 #!/bin/bash
 set -e
 
+# PID 1 ignores signals it has no handler for, so without this a `docker stop`
+# during startup waits out its timeout. docker-init installs its own handlers.
+trap 'exit 0' SIGTERM SIGINT
+
 # -------------------------------------------------------------
 # Seed config volumes on first boot
 # -------------------------------------------------------------

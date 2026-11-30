@@ -64,6 +64,10 @@ RUN apt-get update && \
     apt-get -y install --no-install-recommends unbound dns-root-data && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 
+RUN apt-get update && \
+    apt-get -y install --no-install-recommends logrotate && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+
 # Seed unbound's DNSSEC trust anchor from dns-root-data's bundled copy.
 # Normally a systemd ExecStartPre (unbound-anchor) does this on first boot,
 # but that never runs in a container build; without a root.key at this
@@ -107,6 +111,11 @@ COPY unbound/          /etc/unbound.defaults/
 # with our 4 files and lose the package's stock filter/action library.
 RUN cp -r /etc/fail2ban /etc/fail2ban.defaults
 
+# Log rotation policy. Not a volume, so image updates apply to it; logrotate
+# refuses a config file that others can write to.
+COPY logrotate/ulaknode.conf /etc/ulaknode/logrotate.conf
+RUN chmod 644 /etc/ulaknode/logrotate.conf
+
 # Copy scripts
 COPY scripts/* /usr/local/bin/
 RUN chmod 755 /usr/local/bin/*
@@ -118,6 +127,11 @@ RUN mkdir -p /run/opendkim /run/opendmarc /run/fail2ban /run/unbound && \
     chown -R unbound:unbound /run/unbound && \
     chgrp ulaknode-mail /run/opendkim /run/opendmarc && \
     chmod 2770 /run/opendkim /run/opendmarc
+
+# An empty volume takes on the ownership of whatever image mounts it next, so a
+# sidecar attached before the first delivery could break /var/mail. A file in
+# it keeps the volume from ever being empty (see also set-conf-permissions).
+RUN touch /var/mail/.ulaknode
 
 # Create DKIM key store
 RUN mkdir -p /etc/opendkim/keys /etc/opendkim.defaults/keys && \
@@ -134,7 +148,7 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 EXPOSE 25 587 993 8787
 
 HEALTHCHECK --interval=60s --timeout=10s --start-period=60s --retries=3 \
-    CMD postfix status && dovecot status \
+    CMD postfix status && doveadm service status > /dev/null \
         && test -S /run/opendkim/opendkim.sock \
         && test -S /run/opendmarc/opendmarc.sock \
         && dig +short +time=2 +tries=1 @127.0.0.1 . NS > /dev/null \

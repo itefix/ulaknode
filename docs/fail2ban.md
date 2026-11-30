@@ -8,8 +8,8 @@ Fail2ban's default ban action writes `iptables` rules, which don't work
 from inside a container's network namespace. Instead, ulaknode's Fail2ban
 is configured with a custom action that bans at the application layer:
 it edits the same access-control tables Postfix and Dovecot already read
-(a Postfix `cidr` access table for SMTP, a Dovecot filter-scoped `deny`
-passdb for IMAP) rather than touching the network stack. That means it
+(a Postfix `cidr` access table for SMTP, a Dovecot `deny` passdb keyed on
+the client address for IMAP) rather than touching the network stack. That means it
 needs no elevated container privileges (`NET_ADMIN`/`--privileged`) — it
 only needs what it already has: read access to `/var/log` and write
 access to `/etc/postfix`/`/etc/dovecot`.
@@ -20,7 +20,7 @@ attacker → Postfix/Dovecot reject at the application layer (Fail2ban bans here
 
 **This stops credential-stuffing and brute-force login attempts, not
 volumetric floods.** A banned IP still completes the TCP handshake and
-gets an instant reject — that's fine for repeated bad logins, but actual
+is then refused — that's fine for repeated bad logins, but actual
 flood/DoS protection is a host- or network-edge concern (rate-limiting
 at your firewall or provider), outside what an application-layer ban can
 do.
@@ -46,10 +46,34 @@ What's already protecting you in addition to this:
 | `ulaknode-smtp` | `/var/log/mail.log` | SASL auth failures, unauthorized RCPT attempts |
 | `ulaknode-imap` | `/var/log/dovecot.log` | IMAP login failures |
 
-Both default to `maxretry = 5`, `findtime = 10m`, `bantime = 1h`. A ban
-from `ulaknode-smtp` blocks SMTP (25/587) only; a ban from
-`ulaknode-imap` blocks IMAP (993) only — each protocol is banned
-independently, at its own layer.
+Both default to `maxretry = 5`, `findtime = 1d`, `bantime = 1h`. The long
+window is deliberate: password guessing is often spread over many addresses,
+each trying only a few times an hour. It also means five wrong passwords in a
+day from one address are enough, for example from a device that still has an
+old password.
+
+What a banned address gets:
+
+| Jail | Effect |
+|---|---|
+| `ulaknode-smtp` | Postfix refuses the connection on 25 and 587 before `AUTH`. IMAP is not affected. |
+| `ulaknode-imap` | Dovecot rejects every login, even with the right password. This covers IMAP (993) and SMTP `AUTH` (25/587), since Postfix authenticates through Dovecot. Inbound mail is not affected. |
+
+### How SMTP bans are enforced
+
+The ban table is checked in `smtpd_client_restrictions`, both in `main.cf` and
+in the `submission` service in `master.cf`, with `smtpd_delay_reject = no` so
+that the check runs at connect time. With the Postfix default (`yes`) it would
+only run at `RCPT TO`, which a password-guessing client never reaches.
+
+If you customise these settings:
+
+- Keep `check_client_access cidr:/etc/postfix/fail2ban_clients` first in every
+  `smtpd_client_restrictions`, including per-service overrides.
+- While `smtpd_delay_reject = no`, don't put `permit_sasl_authenticated,reject`
+  (or anything else that depends on authentication) in client or HELO
+  restrictions. Nobody has authenticated at that point, so **every user would be
+  locked out**. Require authentication in `smtpd_relay_restrictions` instead.
 
 ---
 
@@ -75,7 +99,15 @@ To see exactly what's being enforced at the Postfix/Dovecot layer:
 
 ```bash
 docker exec ulaknode cat /etc/postfix/fail2ban_clients
-docker exec ulaknode ls /etc/dovecot/fail2ban.d/
+docker exec ulaknode cat /etc/dovecot/fail2ban_clients
+```
+
+The Dovecot list holds one hex-encoded address per line. To decode it:
+
+```bash
+docker exec ulaknode python3 -c \
+  'for l in open("/etc/dovecot/fail2ban_clients"):
+    if l[0] != "#": print(bytes.fromhex(l.strip().rstrip(":")).decode())'
 ```
 
 ---
@@ -88,6 +120,14 @@ Edit `/etc/fail2ban/jail.d/ulaknode.conf` (persisted in the
 ```bash
 docker exec ulaknode vi /etc/fail2ban/jail.d/ulaknode.conf
 docker exec ulaknode ulaknode-service reload fail2ban
+```
+
+### Exempting your own networks
+
+Add `ignoreip` to each jail to keep trusted addresses from being banned:
+
+```ini
+ignoreip = 127.0.0.1/8 ::1 192.0.2.0/24
 ```
 
 ### Persistent, escalating bans
@@ -114,19 +154,20 @@ This extends ban times for repeat offenders up to 30 days.
   the entry directly and reload:
 
   ```bash
-  # SMTP — edit out the offending line
-  docker exec ulaknode sed -i "/^<ip> /d" /etc/postfix/fail2ban_clients
-  docker exec ulaknode ulaknode-service reload postfix
-
-  # IMAP — remove its ban file
-  docker exec ulaknode rm -f "/etc/dovecot/fail2ban.d/<ip-with-dots-for-colons-and-slashes>.conf"
-  docker exec ulaknode ulaknode-service reload dovecot
+  docker exec ulaknode ulaknode-ban unban <ip> smtp
+  docker exec ulaknode ulaknode-ban unban <ip> imap
   ```
 
 - **Fail2ban isn't banning anything:** check it's running
   (`docker exec ulaknode ulaknode-service status fail2ban`) and check its
   own log for filter/action errors:
   `docker exec ulaknode ulaknode-errlog fail2ban`.
+
+- **`ulaknode-ban: WARNING` in `docker logs ulaknode`:** the startup check
+  found customised settings that it won't change on its own. Until you adjust
+  them as described under [How SMTP bans are
+  enforced](#how-smtp-bans-are-enforced), the ban the warning describes is not
+  fully effective.
 
 - **Bans don't survive a container restart the way you'd expect:**
   confirm the `ulak_fail2ban` volume is actually mounted — without it,
