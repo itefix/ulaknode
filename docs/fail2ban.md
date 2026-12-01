@@ -138,11 +138,15 @@ expires. For repeat offenders, add progressive escalation:
 ```ini
 # /etc/fail2ban/jail.d/ulaknode.conf — add to each jail:
 bantime.increment = true
-bantime.multiplier = 24
 bantime.maxtime = 30d
 ```
 
-This extends ban times for repeat offenders up to 30 days.
+Each further ban of the same address then lasts twice as long as the one
+before, up to `bantime.maxtime`. With `bantime = 1h`: 1h, 2h, 4h, 8h, and so
+on, up to 30 days.
+
+Earlier versions of this guide also listed `bantime.multiplier = 24`. Fail2ban
+has no such option and ignores it, so you can remove the line.
 
 ---
 
