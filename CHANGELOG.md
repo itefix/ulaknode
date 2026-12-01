@@ -3,6 +3,20 @@
 Versions are [semver](https://semver.org/) and match the Docker Hub image
 tags (`ghcr.io/itefix/ulaknode:<version>`).
 
+## 2.11.1 - 2026-12-01
+
+Fixes SMTP bans missing many password guessers. Upgrade recommended.
+
+- The SMTP filter now counts failed logins from clients with a `-` in their host
+  name. Before, such clients were never banned, however often they tried.
+- Text chosen by the client, such as the user name, can no longer get another
+  address banned.
+- Upgrading: the filter in an existing volume is replaced at startup if it is
+  unchanged. Look for `ulaknode-ban: WARNING` in `docker logs ulaknode`: it
+  means a customised `/etc/fail2ban/filter.d/ulaknode-smtp.conf` was left alone.
+  Copy the `failregex` lines from
+  `/etc/fail2ban.defaults/filter.d/ulaknode-smtp.conf` into it.
+
 ## 2.11.0 - 2026-11-30
 
 Fixes Fail2ban, which did not stop password guessing, and adds log rotation.

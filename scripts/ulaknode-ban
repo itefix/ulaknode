@@ -18,6 +18,8 @@ PF_CHECK="check_client_access cidr:$PF_TABLE"
 OLD_SUBMISSION="permit_sasl_authenticated,reject"
 # sha256 of the IMAP filter shipped before 2.11.0
 OLD_IMAP_FILTER_SHA=0ebee31dbabc33560429940a17b7a8f26f7c4ab7d50a9f738b989f945aa96b6b
+# sha256 of the SMTP filter shipped before 2.11.1
+OLD_SMTP_FILTER_SHA=33c226aff68b92445614f3b69bf8beb56344876007c8085b9e857d41419b0a74
 
 usage() {
     echo "Usage: ulaknode-ban <ban|unban> <ip> <smtp|imap>" >&2
@@ -159,7 +161,7 @@ init_dovecot() {
 
 # Replace the IMAP filter that never matched Dovecot 2.4, and widen the old
 # 10 minute window along with it. Runs once: afterwards the old filter is gone.
-init_fail2ban() {
+init_imap_filter() {
     local filter=/etc/fail2ban/filter.d/ulaknode-imap.conf
     local jail=/etc/fail2ban/jail.d/ulaknode.conf
     [[ -f "$filter" ]] || return 0
@@ -175,6 +177,18 @@ init_fail2ban() {
     fi
 }
 
+# Replace the SMTP filter that missed every client with a '-' in its host name.
+init_smtp_filter() {
+    local filter=/etc/fail2ban/filter.d/ulaknode-smtp.conf
+    [[ -f "$filter" ]] || return 0
+    if [[ "$(sha256sum < "$filter")" == "$OLD_SMTP_FILTER_SHA  -" ]]; then
+        cp /etc/fail2ban.defaults/filter.d/ulaknode-smtp.conf "$filter" || return 1
+        echo "ulaknode-ban: updated the SMTP filter"
+    elif grep -qF '[\w./]+\[<HOST>\]' "$filter"; then
+        warn "customised $filter misses clients with '-' in their host name — compare with /etc/fail2ban.defaults"
+    fi
+}
+
 ACTION="${1:-}"
 
 case "$ACTION" in
@@ -183,7 +197,8 @@ case "$ACTION" in
     rc=0
     init_postfix  || rc=1
     init_dovecot  || rc=1
-    init_fail2ban || rc=1
+    init_imap_filter || rc=1
+    init_smtp_filter || rc=1
     exit $rc
     ;;
   ban|unban) ;;

@@ -171,7 +171,9 @@ has no such option and ignores it, so you can remove the line.
   found customised settings that it won't change on its own. Until you adjust
   them as described under [How SMTP bans are
   enforced](#how-smtp-bans-are-enforced), the ban the warning describes is not
-  fully effective.
+  fully effective. If the warning names a filter file, copy the `failregex`
+  lines from the same file under `/etc/fail2ban.defaults/filter.d/` into it,
+  then run `ulaknode-service reload fail2ban`.
 
 - **Bans don't survive a container restart the way you'd expect:**
   confirm the `ulak_fail2ban` volume is actually mounted — without it,
